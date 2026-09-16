@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import inspect
 import json
 import os
 import pathlib
@@ -201,6 +202,26 @@ def _ensure_comfy() -> None:
     _comfy_ready = True
 
 
+def _create_prompt_server(loop: asyncio.AbstractEventLoop, execution_module: Any, server_module: Any) -> tuple[Any, Any | None]:
+    """Create a PromptServer across the old and asset-manager ComfyUI APIs."""
+    parameters = inspect.signature(server_module.PromptServer).parameters
+    asset_manager = None
+    if "asset_manager" in parameters:
+        asset_manager_factory = getattr(execution_module, "default_asset_manager", None)
+        if not callable(asset_manager_factory):
+            raise RuntimeError("ComfyUI requires an asset manager but provides no default factory")
+        asset_manager = asset_manager_factory()
+        server_instance = server_module.PromptServer(loop, asset_manager)
+    else:
+        server_instance = server_module.PromptServer(loop)
+
+    # Current PromptServer creates this itself; older releases expected callers
+    # to attach a queue after construction.
+    if getattr(server_instance, "prompt_queue", None) is None:
+        server_instance.prompt_queue = execution_module.PromptQueue(server_instance)
+    return server_instance, asset_manager
+
+
 def _init_comfy_nodes() -> None:
     global _nodes_ready
     if _nodes_ready:
@@ -218,8 +239,7 @@ def _init_comfy_nodes() -> None:
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    server_instance = server.PromptServer(loop)
-    execution.PromptQueue(server_instance)
+    _create_prompt_server(loop, execution, server)
     loop.run_until_complete(nodes.init_extra_nodes())
     _nodes_ready = True
 
@@ -568,8 +588,8 @@ def _validate_request(mode: str, prompt: str, edit_prompt: str, primary: str | N
     if mode == "edit":
         if not primary:
             raise ValueError("upload a primary image for edit mode")
-        if not (edit_prompt or prompt or "").strip():
-            raise ValueError("enter an edit instruction in the prompt or edit instruction field")
+        if not (edit_prompt or "").strip():
+            raise ValueError("enter an edit instruction")
 
 
 def _inject_t2i(
@@ -639,12 +659,14 @@ def _execute_workflow(workflow: dict[str, Any]) -> list[str]:
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    server_instance = server.PromptServer(loop)
-    executor = execution.PromptExecutor(
-        server_instance,
-        cache_type=execution.CacheType.RAM_PRESSURE,
-        cache_args={"lru": 0, "ram": 2.0, "ram_inactive": 8.0},
-    )
+    server_instance, asset_manager = _create_prompt_server(loop, execution, server)
+    executor_kwargs = {
+        "cache_type": execution.CacheType.RAM_PRESSURE,
+        "cache_args": {"lru": 0, "ram": 2.0, "ram_inactive": 8.0},
+    }
+    if asset_manager is not None and "asset_manager" in inspect.signature(execution.PromptExecutor).parameters:
+        executor_kwargs["asset_manager"] = asset_manager
+    executor = execution.PromptExecutor(server_instance, **executor_kwargs)
     prompt_id = str(uuid.uuid4())
     save_id = _find_node(workflow, "SaveImage")
     executor.execute(workflow, prompt_id, extra_data={}, execute_outputs=[save_id])
@@ -745,7 +767,7 @@ def generate(
     staged: list[pathlib.Path] = []
     try:
         _validate_request(mode, prompt, edit_prompt, primary_image)
-        effective_edit_prompt = (edit_prompt or prompt or "").strip()
+        effective_edit_prompt = (edit_prompt or "").strip()
         if sampler not in SAMPLERS or scheduler not in SCHEDULERS:
             raise ValueError("unsupported sampler or scheduler")
         custom_base = None
@@ -957,7 +979,8 @@ def create_ui() -> gr.Blocks:
                 with gr.Column(visible=False) as image_inputs:
                     primary = gr.Image(type="filepath", label="primary image / scene")
                     second = gr.Image(type="filepath", label="optional second reference")
-                prompt = gr.Textbox(value="A cinematic portrait in soft natural light", label="prompt", lines=3)
+                with gr.Column() as t2i_prompt:
+                    prompt = gr.Textbox(value="A cinematic portrait in soft natural light", label="prompt", lines=3)
                 edit_prompt = gr.Textbox(label="edit instruction", lines=3, visible=False, placeholder="recolor the jacket to matte black")
                 with gr.Column() as t2i_resolution:
                     with gr.Row():
@@ -1043,9 +1066,19 @@ def create_ui() -> gr.Blocks:
 
         def on_mode_change(value: str):
             editing = value == "edit"
-            return gr.update(visible=editing), gr.update(visible=not editing), gr.update(visible=editing), gr.update(visible=editing)
+            return (
+                gr.update(visible=editing),
+                gr.update(visible=not editing),
+                gr.update(visible=editing),
+                gr.update(visible=editing),
+                gr.update(visible=not editing),
+            )
 
-        mode.change(on_mode_change, inputs=[mode], outputs=[image_inputs, t2i_resolution, edit_controls, edit_prompt])
+        mode.change(
+            on_mode_change,
+            inputs=[mode],
+            outputs=[image_inputs, t2i_resolution, edit_controls, edit_prompt, t2i_prompt],
+        )
 
         def on_base_model_change(value: str):
             return gr.update(visible=value == CUSTOM_BASE_MODEL)
@@ -1161,7 +1194,7 @@ def create_ui() -> gr.Blocks:
             prompt, edit_prompt, width, height, target_mp, grounding,
             ref_boost, ref_boost_a, steps, cfg, sampler, scheduler, seed,
             randomize, gen_budget, custom_loras, *all_lora_sliders, profile_status, image_inputs,
-            t2i_resolution, edit_controls, custom_base_controls,
+            t2i_resolution, edit_controls, custom_base_controls, t2i_prompt,
         ]
         settings_keys = [
             "mode", "base_model", "custom_base_repo", "custom_base_filename", "custom_base_revision",
@@ -1239,6 +1272,7 @@ def create_ui() -> gr.Blocks:
                 gr.update(visible=not editing) if "mode" in view_data else gr.update(),
                 gr.update(visible=editing) if "mode" in view_data else gr.update(),
                 gr.update(visible=custom_base_visible) if "base_model" in view_data else gr.update(),
+                gr.update(visible=not editing) if "mode" in view_data else gr.update(),
             ])
             return tuple(updates)
 

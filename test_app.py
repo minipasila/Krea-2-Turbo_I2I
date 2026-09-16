@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,49 @@ import app  # noqa: E402
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_prompt_server_uses_current_asset_manager_api_without_replacing_queue(self):
+        asset_manager = object()
+        existing_queue = object()
+
+        class PromptServer:
+            def __init__(self, loop, asset_manager):
+                self.loop = loop
+                self.asset_manager = asset_manager
+                self.prompt_queue = existing_queue
+
+        class UnexpectedPromptQueue:
+            def __init__(self, server):
+                raise AssertionError("current PromptServer already created its queue")
+
+        execution = types.SimpleNamespace(
+            default_asset_manager=lambda: asset_manager,
+            PromptQueue=UnexpectedPromptQueue,
+        )
+        server = types.SimpleNamespace(PromptServer=PromptServer)
+
+        instance, resolved_manager = app._create_prompt_server(object(), execution, server)
+
+        self.assertIs(instance.asset_manager, asset_manager)
+        self.assertIs(instance.prompt_queue, existing_queue)
+        self.assertIs(resolved_manager, asset_manager)
+
+    def test_prompt_server_keeps_legacy_constructor_and_adds_queue(self):
+        class PromptServer:
+            def __init__(self, loop):
+                self.loop = loop
+
+        class PromptQueue:
+            def __init__(self, server):
+                self.server = server
+
+        execution = types.SimpleNamespace(PromptQueue=PromptQueue)
+        server = types.SimpleNamespace(PromptServer=PromptServer)
+
+        instance, resolved_manager = app._create_prompt_server(object(), execution, server)
+
+        self.assertIs(instance.prompt_queue.server, instance)
+        self.assertIsNone(resolved_manager)
+
     def test_text_to_image_loader_and_prompt_injection(self):
         workflow = app._t2i_workflow()
         app._inject_t2i(
@@ -158,7 +202,8 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             app._validate_request("edit", "", "", "source.png")
         app._validate_request("edit", "", "change the color", "source.png")
-        app._validate_request("edit", "change the color", "", "source.png")
+        with self.assertRaises(ValueError):
+            app._validate_request("edit", "change the color", "", "source.png")
 
     def test_gpu_duration_accepts_spaces_positional_callback(self):
         values = [
@@ -176,7 +221,7 @@ class WorkflowTests(unittest.TestCase):
     def test_runtime_uses_ram_pressure_executor_configuration(self):
         with open(app.__file__, encoding="utf-8") as source_file:
             source = source_file.read()
-        self.assertIn("cache_type=execution.CacheType.RAM_PRESSURE", source)
+        self.assertIn('"cache_type": execution.CacheType.RAM_PRESSURE', source)
         self.assertIn('"ram": 2.0', source)
         self.assertIn('"ram_inactive": 8.0', source)
 
