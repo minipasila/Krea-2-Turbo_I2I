@@ -8,7 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ["KREA_SKIP_STARTUP"] = "1"
 sys.path.insert(0, os.path.dirname(__file__))
@@ -17,7 +17,7 @@ import app  # noqa: E402
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_prompt_server_uses_current_asset_manager_api_without_replacing_queue(self):
+    def test_prompt_server_uses_older_asset_manager_factory_without_replacing_queue(self):
         asset_manager = object()
         existing_queue = object()
 
@@ -42,6 +42,98 @@ class WorkflowTests(unittest.TestCase):
         self.assertIs(instance.asset_manager, asset_manager)
         self.assertIs(instance.prompt_queue, existing_queue)
         self.assertIs(resolved_manager, asset_manager)
+
+    def test_prompt_server_supports_current_comfy_without_reexported_factory(self):
+        asset_manager = object()
+        existing_queue = object()
+        args = object()
+        no_assets = Mock(return_value=asset_manager)
+
+        class PromptServer:
+            def __init__(self, loop, asset_manager):
+                self.asset_manager = asset_manager
+                self.prompt_queue = existing_queue
+
+        execution = types.SimpleNamespace(PromptQueue=Mock())
+        server = types.SimpleNamespace(PromptServer=PromptServer)
+        modules = {
+            "app.assets.manager": types.SimpleNamespace(NoAssets=no_assets),
+            "comfy.cli_args": types.SimpleNamespace(args=args),
+        }
+        with patch.dict(sys.modules, modules):
+            instance, resolved_manager = app._create_prompt_server(object(), execution, server)
+
+        no_assets.assert_called_once_with(args)
+        execution.PromptQueue.assert_not_called()
+        self.assertIs(instance.asset_manager, asset_manager)
+        self.assertIs(instance.prompt_queue, existing_queue)
+        self.assertIs(resolved_manager, asset_manager)
+
+    def test_execution_shares_current_no_assets_manager_with_server(self):
+        asset_manager = object()
+        created_servers = []
+
+        class PromptServer:
+            def __init__(self, loop, asset_manager):
+                self.asset_manager = asset_manager
+                self.prompt_queue = object()
+                created_servers.append(self)
+
+        run = types.SimpleNamespace(success=True, history_result={"outputs": {
+            "save": {"images": [{"filename": "result.png", "type": "output"}]},
+        }})
+        executor = types.SimpleNamespace(execute=Mock(return_value=run))
+        executor_factory = Mock(return_value=executor)
+
+        def make_executor(server, cache_type, cache_args, asset_manager=None):
+            return executor_factory(server, asset_manager=asset_manager)
+
+        execution = types.SimpleNamespace(
+            PromptExecutor=make_executor,
+            CacheType=types.SimpleNamespace(RAM_PRESSURE=object()),
+        )
+        modules = {
+            "execution": execution,
+            "server": types.SimpleNamespace(PromptServer=PromptServer),
+            "app.assets.manager": types.SimpleNamespace(NoAssets=lambda args: asset_manager),
+            "comfy.cli_args": types.SimpleNamespace(args=object()),
+        }
+        with patch.dict(sys.modules, modules), \
+                patch.object(app.asyncio, "new_event_loop", return_value=object()), \
+                patch.object(app.asyncio, "set_event_loop"), \
+                patch.object(Path, "exists", return_value=True):
+            paths = app._execute_workflow({"save": {"class_type": "SaveImage"}})
+
+        executor_factory.assert_called_once_with(created_servers[0], asset_manager=asset_manager)
+        self.assertIs(created_servers[0].asset_manager, asset_manager)
+        self.assertEqual(paths, [str(app.OUTPUT / "result.png")])
+        self.assertEqual(executor.execute.call_args.kwargs["execute_outputs"], ["save"])
+
+    def test_execution_reads_failure_from_returned_run(self):
+        run = types.SimpleNamespace(success=False, status_messages=["started", "sampler failed"])
+        executor = types.SimpleNamespace(execute=Mock(return_value=run))
+        with self.assertRaisesRegex(RuntimeError, "sampler failed"):
+            self._execute_with(executor)
+
+    def test_execution_reads_legacy_executor_when_execute_returns_none(self):
+        executor = types.SimpleNamespace(
+            execute=Mock(return_value=None),
+            success=True,
+            history_result={"outputs": {"save": {"images": [{"filename": "legacy.png"}]}}},
+        )
+        self.assertEqual(self._execute_with(executor), [str(app.OUTPUT / "legacy.png")])
+
+    def _execute_with(self, executor):
+        execution = types.SimpleNamespace(
+            PromptExecutor=Mock(return_value=executor),
+            CacheType=types.SimpleNamespace(RAM_PRESSURE=object()),
+        )
+        with patch.dict(sys.modules, {"execution": execution, "server": object()}), \
+                patch.object(app, "_create_prompt_server", return_value=(object(), None)), \
+                patch.object(app.asyncio, "new_event_loop", return_value=object()), \
+                patch.object(app.asyncio, "set_event_loop"), \
+                patch.object(Path, "exists", return_value=True):
+            return app._execute_workflow({"save": {"class_type": "SaveImage"}})
 
     def test_prompt_server_keeps_legacy_constructor_and_adds_queue(self):
         class PromptServer:
@@ -73,7 +165,9 @@ class WorkflowTests(unittest.TestCase):
             scheduler="beta",
             seed=42,
         )
-        self.assertEqual(workflow["1"]["inputs"]["unet_name"], app.CUSTOM_KREA_FILE)
+        self.assertEqual(workflow["1"]["inputs"]["unet_name"], "finepornV4INT8NVFP4BF16_v4.safetensors")
+        self.assertEqual(app.BASE_MODELS[app.DEFAULT_BASE_MODEL]["repo"], "mpasila/Krea-2-Models")
+        self.assertEqual(app.BASE_MODELS[app.DEFAULT_BASE_MODEL]["filename"], app.DEFAULT_BASE_MODEL)
         self.assertEqual(app.BASE_MODELS[app.CUSTOM_KREA_FILE]["repo"], "mpasila/Krea-2-Models")
         self.assertIn(app.MUSE_KREA_FILE, app.BASE_MODELS)
         self.assertEqual(workflow["2"]["inputs"]["clip_name"], "qwen3vl_4b_fp8_scaled.safetensors")
@@ -83,6 +177,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_edit_workflow_has_mandatory_adapter_and_optional_second_reference(self):
         workflow = app._edit_workflow(True)
+        self.assertEqual(workflow["5"]["inputs"]["unet_name"], "finepornV4INT8NVFP4BF16_v4.safetensors")
         self.assertEqual(workflow["6"]["class_type"], "LoraLoaderModelOnly")
         self.assertTrue(workflow["6"]["inputs"]["lora_name"].endswith(app.IDENTITY_FILE))
         self.assertIn("source_latent_b", workflow["9"]["inputs"])

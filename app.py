@@ -42,6 +42,8 @@ except ImportError:  # pragma: no cover - lets pure unit tests import helpers.
 
 from settings_utils import (
     APP_ID,
+    LORA_WEIGHT_MAX,
+    LORA_WEIGHT_MIN,
     PROFILE_SCHEMA_VERSION,
     build_settings,
     extract_image_settings,
@@ -69,9 +71,15 @@ KREA_REPO = "Comfy-Org/Krea-2"
 CUSTOM_KREA_REPO = "mpasila/Krea-2-Models"
 CUSTOM_KREA_FILE = "pornmasterKrea2_v2TurboInt8.safetensors"
 MUSE_KREA_FILE = "museByStableYogi_v25EXTENDEDTURBO.safetensors"
-DEFAULT_BASE_MODEL = CUSTOM_KREA_FILE
+FINEPORN_KREA_FILE = "finepornV4INT8NVFP4BF16_v4.safetensors"
+DEFAULT_BASE_MODEL = FINEPORN_KREA_FILE
 CUSTOM_BASE_MODEL = "__custom_huggingface_base_model__"
 BASE_MODELS = {
+    FINEPORN_KREA_FILE: {
+        "label": "FinePorn V4 Krea2",
+        "repo": CUSTOM_KREA_REPO,
+        "filename": FINEPORN_KREA_FILE,
+    },
     MUSE_KREA_FILE: {
         "label": "Muse By Stable Yogi Krea2",
         "repo": CUSTOM_KREA_REPO,
@@ -208,9 +216,16 @@ def _create_prompt_server(loop: asyncio.AbstractEventLoop, execution_module: Any
     asset_manager = None
     if "asset_manager" in parameters:
         asset_manager_factory = getattr(execution_module, "default_asset_manager", None)
-        if not callable(asset_manager_factory):
-            raise RuntimeError("ComfyUI requires an asset manager but provides no default factory")
-        asset_manager = asset_manager_factory()
+        if callable(asset_manager_factory):
+            asset_manager = asset_manager_factory()
+        else:
+            # New ComfyUI no longer re-exports the factory from execution.
+            # Match its embedded PromptExecutor default: this headless Space
+            # uses file paths, not ComfyUI's asset database or background scans.
+            from app.assets.manager import NoAssets
+            from comfy.cli_args import args
+
+            asset_manager = NoAssets(args)
         server_instance = server_module.PromptServer(loop, asset_manager)
     else:
         server_instance = server_module.PromptServer(loop)
@@ -669,12 +684,15 @@ def _execute_workflow(workflow: dict[str, Any]) -> list[str]:
     executor = execution.PromptExecutor(server_instance, **executor_kwargs)
     prompt_id = str(uuid.uuid4())
     save_id = _find_node(workflow, "SaveImage")
-    executor.execute(workflow, prompt_id, extra_data={}, execute_outputs=[save_id])
-    if not executor.success:
-        message = executor.status_messages[-1] if executor.status_messages else "ComfyUI execution failed"
+    run = executor.execute(workflow, prompt_id, extra_data={}, execute_outputs=[save_id])
+    # Older ComfyUI stores the run on the executor instead of returning a PromptRun.
+    if run is None:
+        run = executor
+    if not run.success:
+        message = run.status_messages[-1] if run.status_messages else "ComfyUI execution failed"
         raise RuntimeError(str(message))
     paths: list[pathlib.Path] = []
-    for output in executor.history_result.get("outputs", {}).values():
+    for output in run.history_result.get("outputs", {}).values():
         for items in output.values():
             if not isinstance(items, list):
                 continue
@@ -787,7 +805,7 @@ def generate(
             if filename not in _lora_by_filename:
                 raise ValueError(f"catalog LoRA is not available: {filename}")
             numeric_weight = float(weight)
-            if numeric_weight < -3.0 or numeric_weight > 3.0:
+            if not LORA_WEIGHT_MIN <= numeric_weight <= LORA_WEIGHT_MAX:
                 raise ValueError(f"catalog LoRA weight is out of range: {filename}")
             if abs(numeric_weight) > 1e-6:
                 enabled_loras.append((_ensure_lora(filename), numeric_weight))
@@ -995,7 +1013,8 @@ def create_ui() -> gr.Blocks:
                     gr.Markdown(
                         "Set a weight other than zero to enable a catalog LoRA. "
                         "Enabled catalog entries are stacked in catalog order, followed "
-                        "by custom rows. Negative weights are supported for sliders."
+                        f"by custom rows. Catalog and custom weights support {LORA_WEIGHT_MIN:g} "
+                        f"to {LORA_WEIGHT_MAX:g}; you can type an exact value into a slider's number field."
                     )
                     with gr.Row():
                         lora_search = gr.Textbox(
@@ -1020,8 +1039,8 @@ def create_ui() -> gr.Blocks:
                         if triggers:
                             label += f" — {triggers}"
                         lora_slider_map[filename] = gr.Slider(
-                            minimum=-3.0,
-                            maximum=3.0,
+                            minimum=LORA_WEIGHT_MIN,
+                            maximum=LORA_WEIGHT_MAX,
                             value=0.0,
                             step=0.05,
                             label=label,
@@ -1258,7 +1277,7 @@ def create_ui() -> gr.Blocks:
                 except (TypeError, ValueError):
                     warnings.append(f"ignored invalid catalog LoRA weight: {filename}")
                     continue
-                if not -3.0 <= weight <= 3.0:
+                if not LORA_WEIGHT_MIN <= weight <= LORA_WEIGHT_MAX:
                     warnings.append(f"ignored out-of-range catalog LoRA weight: {filename}")
                     continue
                 catalog_values[filename] = weight

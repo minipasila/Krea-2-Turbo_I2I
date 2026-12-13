@@ -15,6 +15,8 @@ from PIL import Image, PngImagePlugin
 
 APP_ID = "krea-2-turbo-i2i"
 PROFILE_SCHEMA_VERSION = 3
+LORA_WEIGHT_MIN = -100.0
+LORA_WEIGHT_MAX = 100.0
 CUSTOM_LORA_EXTENSIONS = {".safetensors", ".pt", ".ckpt", ".bin"}
 CUSTOM_BASE_MODEL_EXTENSIONS = {".safetensors", ".pt", ".ckpt", ".bin"}
 _HF_REPO_RE = re.compile(
@@ -84,8 +86,10 @@ def validate_custom_lora(row: Any) -> dict[str, Any]:
         raise ValueError("custom LoRA revision contains control characters")
 
     weight_number = _finite_number(weight or 0.0, "custom LoRA weight")
-    if weight_number < -3.0 or weight_number > 3.0:
-        raise ValueError("custom LoRA weight must be between -3 and 3")
+    if not LORA_WEIGHT_MIN <= weight_number <= LORA_WEIGHT_MAX:
+        raise ValueError(
+            f"custom LoRA weight must be between {LORA_WEIGHT_MIN:g} and {LORA_WEIGHT_MAX:g}"
+        )
 
     return {
         "repo_id": repo_id,

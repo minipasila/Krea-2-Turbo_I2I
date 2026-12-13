@@ -19,22 +19,31 @@ This Space runs Krea 2 Turbo through headless ComfyUI execution. It provides:
 - Text-to-image generation.
 - Instruction-based image editing with an optional second reference image.
 - Krea 2 Identity Edit v1.2 conditioning for the edit mode.
-- Two selectable custom Krea 2 Turbo checkpoints.
+- Three selectable Krea 2 checkpoints, with a default preselected.
 - An option to download and use a custom base checkpoint from any accessible Hugging Face repository.
 - A catalog of Krea 2 LoRAs with signed weight controls and search/filtering.
 - Custom LoRAs from any accessible Hugging Face repository.
 - Seed, sampling, grounding, and reference-fidelity controls.
 - PNG metadata and portable JSON settings profiles.
 
+## ComfyUI compatibility
+
+The runtime supports legacy `PromptServer` constructors and newer constructors
+that require an asset manager. On current ComfyUI, where `execution` no longer
+exports `default_asset_manager`, it uses ComfyUI's `NoAssets` manager for headless
+execution. The same manager is passed to the server and executor; generated images
+continue to be saved as files without requiring ComfyUI's asset database.
+
 ## Models
 
 The text encoder and VAE are downloaded from the ungated [Comfy-Org/Krea-2 mirror](https://huggingface.co/Comfy-Org/Krea-2).
-The base-model selector provides both checkpoints from [mpasila/Krea-2-Models](https://huggingface.co/mpasila/Krea-2-Models):
+The base-model selector provides three Krea 2 diffusion checkpoints from
+[mpasila/Krea-2-Models](https://huggingface.co/mpasila/Krea-2-Models), one of which is
+preselected as the default; see that repository for the available checkpoint files.
+Every run also uses:
 
 | File | Role |
 |------|------|
-| `museByStableYogi_v25EXTENDEDTURBO.safetensors` | Muse By Stable Yogi Krea2 diffusion model |
-| `pornmasterKrea2_v2TurboInt8.safetensors` | PornMaster Krea 2 Turbo diffusion model |
 | `qwen3vl_4b_fp8_scaled.safetensors` | Krea 2 Qwen3-VL text encoder |
 | `qwen_image_vae.safetensors` | Krea 2 VAE |
 
@@ -53,7 +62,8 @@ The edit nodes come from [ComfyUI-Krea2Edit](https://github.com/lbouaraba/comfyu
 The built-in catalog is loaded from [`krea2_loras.json`](../krea2_loras.json:1) and downloaded
 lazily from [mpasila/Krea-2-LoRAs](https://huggingface.co/mpasila/Krea-2-LoRAs). A weight of zero
 disables an entry. Enabled catalog entries are applied in the order listed in the catalog, then
-custom rows are applied in their table order. Signed weights are supported for slider LoRAs.
+custom rows are applied in their table order. Catalog and custom LoRA weights support -100 to 100.
+Type an exact weight into a catalog slider's number field when needed.
 
 Custom Hugging Face LoRAs use one table row per file:
 
